@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Template A - one-to-one async messaging with SQS.
+  Producer Lambda -> SQS queue -> Consumer Lambda, with a DLQ and a CloudWatch alarm
+  that emails you (via SNS) when anything lands in the DLQ.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives the "DLQ is not empty" alarm. Confirm the subscription email after deploy.
+    AllowedPattern: ^[^@\s]+@[^@\s]+\.[^@\s]+$
+    ConstraintDescription: Must be a valid email address.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64] # ~20% cheaper than x86_64 for the same work
+    MemorySize: 128
+
+Resources:
+  # ---------------------------------------------------------------- Queues
+  OrdersDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      # Max retention: failed messages need time for a human to investigate.
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  OrdersQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      # AWS recommends visibility timeout >= 6x the consumer's function timeout (10s),
+      # so retries and throttling do not cause a message to reappear while still in progress.
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600 # 4 days (the default, stated explicitly)
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrdersDLQ.Arn
+        # Time until a failing message reaches the DLQ ~= VisibilityTimeout x maxReceiveCount
+        maxReceiveCount: 3
+
+  # ---------------------------------------------------------------- Producer
+  ProducerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/producer/
+      Handler: producer.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref OrdersQueue
+      Policies:
+        # Least privilege: sqs:SendMessage on this one queue only.
+        # (This is the inline policy you created by hand in the console.)
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt OrdersQueue.QueueName
+
+  ProducerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      # Declared explicitly so it has a retention period AND is removed by `sam delete`.
+      # If Lambda creates it implicitly, it lives (and is billed) forever.
+      LogGroupName: !Sub /aws/lambda/${ProducerFunction}
+      RetentionInDays: 7
+
+  # ---------------------------------------------------------------- Consumer
+  ConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/consumer/
+      Handler: consumer.lambda_handler
+      Timeout: 10 # must be <= queue VisibilityTimeout, or AWS rejects the trigger (Exp 4a)
+      Events:
+        OrdersQueueEvent:
+          Type: SQS # SAM also adds the IAM permissions the Lambda poller needs
+          Properties:
+            Queue: !GetAtt OrdersQueue.Arn
+            BatchSize: 10
+            # Return only the failed message ids, so good messages in the batch
+            # are deleted instead of retried (and processed twice).
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  ConsumerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ConsumerFunction}
+      RetentionInDays: 7
+
+  # ---------------------------------------------------------------- Alerting
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  DLQNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Messages are in the orders DLQ. Check consumer logs, fix, then redrive.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrdersDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+      OKActions:
+        - !Ref AlertsTopic
+
+Outputs:
+  ProducerFunctionName:
+    Description: Invoke this to send an order
+    Value: !Ref ProducerFunction
+  ConsumerFunctionName:
+    Value: !Ref ConsumerFunction
+  OrdersQueueUrl:
+    Value: !Ref OrdersQueue
+  OrdersDLQUrl:
+    Value: !Ref OrdersDLQ
+  OrdersDLQArn:
+    Value: !GetAtt OrdersDLQ.Arn
