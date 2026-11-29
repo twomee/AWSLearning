@@ -5,7 +5,7 @@ The same system you built by hand in the console, now as code.
 ```mermaid
 flowchart LR
     P[Producer Lambda<br/>manual invoke] -- SendMessage --> Q[(orders queue<br/>visibility 60s)]
-    Q -- "Lambda service polls<br/>batch ≤ 10" --> C[Consumer Lambda<br/>timeout 10s]
+    Q -- "Lambda service polls<br/>batch ≤ 10, window 10s" --> C[Consumer Lambda<br/>timeout 10s]
     C -. "success: delete<br/>failure: visible again after 60s" .-> Q
     Q -- "after 3 failed receives" --> D[(orders DLQ<br/>14 days)]
     D -- "metric: messages visible" --> A[CloudWatch alarm<br/>DLQ > 0]
@@ -21,12 +21,13 @@ flowchart LR
 | `maxReceiveCount` | 3 | Time to reach the DLQ ≈ 60s × 3 ≈ 3 min |
 | DLQ retention | 14 days | Maximum; humans need time to investigate |
 | Batch size | 10 | Efficient, made safe by partial batch responses ([ADR 0002](../docs/adr/0002-partial-batch-responses.md)) |
+| Batching window | 10s | Without it, the poller invokes with whatever SQS returns immediately (often 1-2 messages). Trade-off: fuller batches vs up to 10s extra latency |
 | Log retention | 7 days | Log groups are declared in the template so `sam delete` removes them |
 | Producer IAM | `sqs:SendMessage` on this queue only | Least privilege (the policy you were missing in the console) |
 
 ### What's different from the console version
 
-1. **Batch size 10 + `ReportBatchItemFailures`**, so one poison message no longer causes the other 9 to be retried.
+1. **Batch size 10 + a 10s batching window + `ReportBatchItemFailures`**, so one poison message no longer causes the other good messages in its batch to be retried.
 2. **The consumer catches errors per message** and returns the failed ids instead of raising.
 3. **Log groups have retention** and are deleted with the stack.
 4. **IAM is generated** from `SQSSendMessagePolicy`, and the SQS event source adds the poller permissions automatically.
@@ -61,7 +62,7 @@ sam logs -n ConsumerFunction --stack-name orders-template-a --tail
 | 1 | Invoke with `events/happy.json` | `Processing order … (receive #1)` then `Done` |
 | 2 | Disable the trigger (Lambda console → Configuration → Triggers), invoke 5×, re-enable | Messages pile up in the queue, then drain. The producer never noticed |
 | 3 | Invoke with `events/poison.json` | Receive #1, #2, #3 about 60s apart → DLQ → alarm email (~10 min) |
-| 4 | Disable the trigger, invoke `poison.json` once and `happy.json` 9×, re-enable (so they arrive as one batch) | **New:** only the poison message is retried; the 9 good ones are processed once |
+| 4 | Invoke `poison.json` once, then `happy.json` 9× right after | **New:** find the RequestId with several `Processing` lines including the poison order. Only the poison order comes back as receive #2 and #3 |
 | 5 | Invoke with `events/slow.json` | `Task timed out after 10 seconds` ×3 → DLQ. Note: a timeout fails the **whole batch**; partial responses can't help |
 | 6 | Change the consumer `Timeout: 10` to `90` in `template.yaml` and run `sam deploy` | **Predict first.** The console checked this when you *created* the trigger. Does CloudFormation re-check when only the function changes? Find out, then revert |
 
