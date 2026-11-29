@@ -70,7 +70,9 @@ Resources:
     Properties:
       CodeUri: src/consumer/
       Handler: consumer.lambda_handler
-      Timeout: 10 # must be <= queue VisibilityTimeout, or AWS rejects the trigger (Exp 4a)
+      # Queue VisibilityTimeout must be >= 6x this. AWS only checks it when the trigger
+      # is created, not when the function changes (Exp 6), so tests/test_template.py enforces it.
+      Timeout: 10
       Events:
         OrdersQueueEvent:
           Type: SQS # SAM also adds the IAM permissions the Lambda poller needs

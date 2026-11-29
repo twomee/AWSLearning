@@ -64,7 +64,7 @@ sam logs -n ConsumerFunction --stack-name orders-template-a --tail
 | 3 | Invoke with `events/poison.json` | Receive #1, #2, #3 about 60s apart → DLQ → alarm email (~10 min) |
 | 4 | Invoke `poison.json` once, then `happy.json` 9× right after | **New:** find the RequestId with several `Processing` lines including the poison order. Only the poison order comes back as receive #2 and #3 |
 | 5 | Invoke with `events/slow.json` | `Task timed out after 10 seconds` ×3 → DLQ. Note: a timeout fails the **whole batch**; partial responses can't help |
-| 6 | Change the consumer `Timeout: 10` to `90` in `template.yaml` and run `sam deploy` | **Predict first.** The console checked this when you *created* the trigger. Does CloudFormation re-check when only the function changes? Find out, then revert |
+| 6 | Change the consumer `Timeout: 10` to `90` in `template.yaml` and run `sam deploy` | **Predict first.** Result: the deploy **succeeds**. AWS only validates the timeout when the trigger is created or updated, not when the function changes. `tests/test_template.py` now fails CI on this, so revert after the experiment |
 
 **Redrive after a fix:** SQS console → orders DLQ → *Start DLQ redrive*. If you don't fix the bug first, the message just fails again.
 

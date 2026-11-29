@@ -13,6 +13,7 @@ dev = [
     "pre-commit",
     "pytest",
     "pytest-cov",
+    "pyyaml>=6.0.4",
     "ruff",
 ]
 
