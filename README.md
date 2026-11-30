@@ -7,7 +7,7 @@ template you can deploy, break on purpose, and delete with one command.
 | Lab | Pattern | Services | Status |
 |---|---|---|---|
 | [A - SQS](template-a-sqs/) | One-to-one async, back pressure, retries, DLQ | Lambda, SQS, CloudWatch, SNS (alerts) | Done |
-| [B - Fan-out](template-b-fanout/) | One-to-many: one order event, many subscribers | + SNS topic -> SQS queues, DynamoDB, S3, CloudWatch Logs | Built, not yet deployed |
+| [B - Fan-out](template-b-fanout/) | One-to-many: one order event, many subscribers | + SNS topic -> SQS queues, DynamoDB, S3, CloudWatch Logs | Done |
 | C - Advanced | Real entry point, event routing, dual-write problem | + API Gateway / ALB, DynamoDB Streams, EventBridge | Planned |
 
 ## When to use what (the short version)
