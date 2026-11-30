@@ -37,12 +37,18 @@ select = [
 "**/tests/**" = ["S101"] # assert is how pytest works
 
 [tool.pytest.ini_options]
-pythonpath = ["template-a-sqs/src/producer", "template-a-sqs/src/consumer"]
-testpaths = ["template-a-sqs/tests"]
-addopts = "--strict-markers"
+pythonpath = [
+    "template-a-sqs/src/producer",
+    "template-a-sqs/src/consumer",
+    "template-b-fanout/src/order",
+    "template-b-fanout/src/consumers",
+]
+testpaths = ["template-a-sqs/tests", "template-b-fanout/tests"]
+# importlib mode: each lab can have its own tests/test_template.py without name clashes
+addopts = "--strict-markers --import-mode=importlib"
 
 [tool.coverage.run]
-source = ["template-a-sqs/src"]
+source = ["template-a-sqs/src", "template-b-fanout/src"]
 branch = true
 
 [tool.coverage.report]

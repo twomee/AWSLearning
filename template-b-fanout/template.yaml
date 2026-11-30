@@ -1,0 +1,441 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Template B - one-to-many fan-out with SNS.
+  Order Lambda saves to DynamoDB and publishes to an SNS topic. SNS pushes a copy to three
+  SQS queues (analytics, accounting, notifications). Each subscriber has its own queue,
+  queue DLQ, subscription DLQ and consumer Lambda, so one failing subscriber never
+  affects the others.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives alarms. Confirm the subscription email after deploy.
+    AllowedPattern: ^[^@\s]+@[^@\s]+\.[^@\s]+$
+    ConstraintDescription: Must be a valid email address.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    MemorySize: 128
+
+Resources:
+  # ================================================================ Data stores
+  # Each table is owned by exactly one service. Accounting does NOT read the orders table:
+  # everything it needs arrives inside the message.
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST # no capacity planning, pay per request (pennies for labs)
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+
+  InvoicesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId # one invoice per order: the key itself enforces idempotency
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+
+  AnalyticsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-lab-data
+            Status: Enabled
+            ExpirationInDays: 7 # lab data; also keeps the bucket small for `sam delete`
+
+  AnalyticsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AnalyticsBucket
+      PolicyDocument:
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt AnalyticsBucket.Arn
+              - !Sub ${AnalyticsBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # ================================================================ Order (publisher)
+  OrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/order/
+      Handler: order.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref OrdersTable
+          TOPIC_ARN: !Ref OrdersTopic
+      Policies:
+        # Least privilege: exactly the two calls this function makes.
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref OrdersTopic
+
+  OrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${OrderFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Fan-out
+  OrdersTopic:
+    Type: AWS::SNS::Topic
+
+  # SNS is a service, not a role we own, so we cannot give it IAM permissions.
+  # Instead every queue SNS writes to must let it in with a resource policy.
+  # This is the block the console added for you automatically. In code, nobody adds it:
+  # forget it and SNS drops the message silently (console steps 8-10).
+  # The subscription DLQs are listed too: SNS writes to them as well.
+  SubscriberQueuesPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref AnalyticsQueue
+        - !Ref AccountingQueue
+        - !Ref NotificationsQueue
+        - !Ref AnalyticsSubscriptionDLQ
+        - !Ref AccountingSubscriptionDLQ
+        - !Ref NotificationsSubscriptionDLQ
+      PolicyDocument:
+        Statement:
+          - Sid: AllowOrdersTopicToSend
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource:
+              - !GetAtt AnalyticsQueue.Arn
+              - !GetAtt AccountingQueue.Arn
+              - !GetAtt NotificationsQueue.Arn
+              - !GetAtt AnalyticsSubscriptionDLQ.Arn
+              - !GetAtt AccountingSubscriptionDLQ.Arn
+              - !GetAtt NotificationsSubscriptionDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref OrdersTopic # only OUR topic, not any SNS topic in the world
+
+  # ================================================================ Subscriber 1: analytics
+  # Every subscriber has the same shape:
+  #   Subscription (SNS -> queue)  + SubscriptionDLQ  : SNS could not deliver
+  #   Queue        (queue -> Lambda) + DLQ            : the consumer failed 3 times
+  AnalyticsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref OrdersTopic
+      Protocol: sqs
+      Endpoint: !GetAtt AnalyticsQueue.Arn
+      # Deliver the published JSON as-is instead of wrapped in the SNS envelope
+      # (Type, TopicArn, Message, ...). Consumers just json.loads(body).
+      RawMessageDelivery: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AnalyticsSubscriptionDLQ.Arn
+
+  AnalyticsSubscriptionDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  AnalyticsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60 # >= 6x consumer timeout (10s), same rule as Template A
+      MessageRetentionPeriod: 345600 # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AnalyticsDLQ.Arn
+        maxReceiveCount: 3
+
+  AnalyticsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AnalyticsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/consumers/
+      Handler: analytics.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref AnalyticsBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub ${AnalyticsBucket.Arn}/orders/* # only its own prefix
+      Events:
+        AnalyticsQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AnalyticsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  AnalyticsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AnalyticsFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Subscriber 2: accounting
+  AccountingSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref OrdersTopic
+      Protocol: sqs
+      Endpoint: !GetAtt AccountingQueue.Arn
+      RawMessageDelivery: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AccountingSubscriptionDLQ.Arn
+
+  AccountingSubscriptionDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AccountingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AccountingDLQ.Arn
+        maxReceiveCount: 3
+
+  AccountingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AccountingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/consumers/
+      Handler: accounting.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref InvoicesTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt InvoicesTable.Arn
+      Events:
+        AccountingQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AccountingQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  AccountingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AccountingFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Subscriber 3: notifications
+  NotificationsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref OrdersTopic
+      Protocol: sqs
+      Endpoint: !GetAtt NotificationsQueue.Arn
+      RawMessageDelivery: true
+      # Filter as close to the source as possible: non-delivered orders never enter this queue.
+      FilterPolicyScope: MessageBody
+      FilterPolicy:
+        status:
+          - delivered
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationsSubscriptionDLQ.Arn
+
+  NotificationsSubscriptionDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  NotificationsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationsDLQ.Arn
+        maxReceiveCount: 3
+
+  NotificationsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  NotificationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/consumers/
+      Handler: notifications.lambda_handler
+      Timeout: 10
+      Events:
+        NotificationsQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  NotificationsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${NotificationsFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Alerting
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # The only trace a failed SNS -> SQS delivery leaves (the graph from console step 10).
+  # Covers all three subscription DLQs; the DLQs tell you which subscriber.
+  DeliveryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: SNS failed to deliver to a subscriber queue. Check the queue policy, then redrive the subscription DLQ.
+      Namespace: AWS/SNS
+      MetricName: NumberOfNotificationsFailed
+      Dimensions:
+        - Name: TopicName
+          Value: !GetAtt OrdersTopic.TopicName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  AnalyticsDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Analytics consumer failed 3 times on a message. Check its logs, fix, then redrive.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AnalyticsDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  AccountingDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Accounting consumer failed 3 times on a message. Check its logs, fix, then redrive.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AccountingDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  NotificationsDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notifications consumer failed 3 times on a message. Check its logs, fix, then redrive.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt NotificationsDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+Outputs:
+  OrderFunctionName:
+    Description: Invoke this to place an order
+    Value: !Ref OrderFunction
+  OrdersTableName:
+    Value: !Ref OrdersTable
+  InvoicesTableName:
+    Value: !Ref InvoicesTable
+  AnalyticsBucketName:
+    Value: !Ref AnalyticsBucket
+  OrdersTopicArn:
+    Value: !Ref OrdersTopic
+  AccountingQueueUrl:
+    Value: !Ref AccountingQueue
