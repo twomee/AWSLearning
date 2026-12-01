@@ -2,6 +2,14 @@
 
 The same system you built by hand in the console, now as code.
 
+## My design (drawn first)
+
+![Hand-drawn design](docs/design.webp)
+
+Hand-drawn before building: push into the queue, the Lambda service pulls, failures go to the DLQ, and CloudWatch alerts by email through SNS.
+
+## As built
+
 ```mermaid
 flowchart LR
     P[Producer Lambda<br/>manual invoke] -- SendMessage --> Q[(orders queue<br/>visibility 60s)]
