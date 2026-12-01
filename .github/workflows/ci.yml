@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        template: [template-a-sqs, template-b-fanout]
+        template: [template-a-sqs, template-b-fanout, template-c-eventbridge]
     defaults:
       run:
         working-directory: ${{ matrix.template }}
