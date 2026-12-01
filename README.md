@@ -8,7 +8,7 @@ template you can deploy, break on purpose, and delete with one command.
 |---|---|---|---|
 | [A - SQS](template-a-sqs/) | One-to-one async, back pressure, retries, DLQ | Lambda, SQS, CloudWatch, SNS (alerts) | Done |
 | [B - Fan-out](template-b-fanout/) | One-to-many: one order event, many subscribers | + SNS topic -> SQS queues, DynamoDB, S3, CloudWatch Logs | Done |
-| [C - Event-driven](template-c-eventbridge/) | Real entry point, event routing, dual-write fix, FIFO ordering | + API Gateway, DynamoDB Streams, EventBridge, SQS FIFO | Built, not yet deployed |
+| [C - Event-driven](template-c-eventbridge/) | Real entry point, event routing, dual-write fix, FIFO ordering | + API Gateway, DynamoDB Streams, EventBridge, SQS FIFO | Done |
 
 ## When to use what (the short version)
 
