@@ -10,6 +10,19 @@ template you can deploy, break on purpose, and delete with one command.
 | [B - Fan-out](template-b-fanout/) | One-to-many: one order event, many subscribers | + SNS topic -> SQS queues, DynamoDB, S3, CloudWatch Logs | Done |
 | [C - Event-driven](template-c-eventbridge/) | Real entry point, event routing, dual-write fix, FIFO ordering | + API Gateway, DynamoDB Streams, EventBridge, SQS FIFO | Done |
 
+## The designs
+
+Each lab started as a hand drawing, made before any code was written.
+
+### A - SQS: one producer, one consumer
+![Template A design](template-a-sqs/docs/design.webp)
+
+### B - SNS fan-out: one event, three subscribers
+![Template B design](template-b-fanout/docs/design.png)
+
+### C - Event-driven: events come from the database
+![Template C design](template-c-eventbridge/docs/design.webp)
+
 ## When to use what (the short version)
 
 | | SQS | SNS | EventBridge |
