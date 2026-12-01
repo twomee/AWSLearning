@@ -3,6 +3,14 @@
 One order event, three independent subscribers. Each one has its own queue, retries and
 DLQs, so a broken subscriber never affects the others.
 
+## My design (drawn first)
+
+![Hand-drawn design](docs/design.png)
+
+Hand-drawn before building: the design review (push/pull, two DLQs per subscriber, the filter on the subscription).
+
+## As built
+
 ```mermaid
 flowchart TB
     I[sam remote invoke] --> O[Order Lambda]

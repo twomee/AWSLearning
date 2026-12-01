@@ -3,6 +3,14 @@
 A real HTTP entry point, events produced by the database itself, routing with EventBridge,
 and a FIFO queue where order matters.
 
+## My design (drawn first)
+
+![Hand-drawn design](docs/design.webp)
+
+Hand-drawn before building. Accounting reads from the stream through its own forwarder and FIFO queue, because EventBridge does not guarantee order.
+
+## As built
+
 ```mermaid
 flowchart TB
     C[curl] -- "POST /orders<br/>PATCH /orders/{id}" --> API[API Gateway<br/>HTTP API, throttled]
