@@ -1,0 +1,570 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Template C - production-shaped event-driven orders.
+  HTTP API -> Order API Lambda -> DynamoDB (the ONLY write). The table's stream produces the
+  events, so a saved order can no longer lose its event (the dual-write gap from Template B).
+  Stream -> forwarder Lambda -> EventBridge bus -> rules -> analytics / notifications queues.
+  Stream -> forwarder Lambda -> accounting FIFO queue, ordered per order.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives alarms. Confirm the subscription email after deploy.
+    AllowedPattern: ^[^@\s]+@[^@\s]+\.[^@\s]+$
+    ConstraintDescription: Must be a valid email address.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    MemorySize: 128
+
+Resources:
+  # ================================================================ Entry point
+  OrdersHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      # No auth in this lab: anyone with the URL can call it. Throttling caps the damage
+      # (and the bill). A real API would add IAM, Cognito or a JWT authorizer (ADR 0004).
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 5
+        ThrottlingBurstLimit: 10
+
+  OrderApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/api/
+      Handler: orders_api.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref OrdersTable
+      Policies:
+        # The fix for the dual write is visible here: this function can ONLY write to
+        # DynamoDB. It has no permission to publish anywhere (tests/test_template.py checks it).
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt OrdersTable.Arn
+      Events:
+        CreateOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersHttpApi
+            Path: /orders
+            Method: POST
+        ChangeStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersHttpApi
+            Path: /orders/{orderId}
+            Method: PATCH
+
+  OrderApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${OrderApiFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Data stores
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      # The change log of the table: every INSERT/MODIFY becomes a stream record,
+      # in order per item, kept for 24 hours. This is where events come from now.
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+
+  InvoicesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+
+  AnalyticsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-lab-data
+            Status: Enabled
+            ExpirationInDays: 7
+
+  AnalyticsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AnalyticsBucket
+      PolicyDocument:
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt AnalyticsBucket.Arn
+              - !Sub ${AnalyticsBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # ================================================================ Stream forwarders
+  # Two small Lambdas read the table's stream, each with its own trigger (a DynamoDB
+  # stream allows 2 readers per shard). Independent on purpose: if the bus forwarder is
+  # broken, accounting still gets its events, and vice versa.
+  #
+  # Why no event is lost: a stream record is only "done" when the forwarder succeeds.
+  # On failure Lambda retries the same record (in order) until MaximumRetryAttempts,
+  # then sends a pointer to it to StreamDLQ. The stream keeps records for 24 hours.
+  # (EventBridge Pipes would do this without code, but it does not exist in il-central-1.)
+  StreamDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  OrdersBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub ${AWS::StackName}-orders
+
+  StreamToBusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/stream/
+      Handler: stream_to_bus.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          EVENT_BUS_NAME: !Ref OrdersBus
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: events:PutEvents
+              Resource: !GetAtt OrdersBus.Arn
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt StreamDLQ.Arn
+      Events:
+        OrdersStream:
+          Type: DynamoDB # SAM adds the stream read permissions
+          Properties:
+            Stream: !GetAtt OrdersTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 10
+            MaximumRetryAttempts: 3
+            BisectBatchOnFunctionError: true
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT", "MODIFY"]}'
+            DestinationConfig:
+              OnFailure:
+                Type: SQS
+                Destination: !GetAtt StreamDLQ.Arn
+
+  StreamToBusLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${StreamToBusFunction}
+      RetentionInDays: 7
+
+  # Accounting needs "placed" before "cancelled" for the same order. EventBridge does NOT
+  # guarantee delivery order, so accounting gets its events straight from the stream (ordered
+  # per item) into a FIFO queue grouped by orderId: ordered per order, and one stuck order
+  # never blocks the others.
+  StreamToAccountingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/stream/
+      Handler: stream_to_accounting.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          ACCOUNTING_QUEUE_URL: !Ref AccountingQueue
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource:
+                - !GetAtt AccountingQueue.Arn
+                - !GetAtt StreamDLQ.Arn
+      Events:
+        OrdersStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt OrdersTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 10
+            MaximumRetryAttempts: 3
+            BisectBatchOnFunctionError: true
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT", "MODIFY"]}'
+            DestinationConfig:
+              OnFailure:
+                Type: SQS
+                Destination: !GetAtt StreamDLQ.Arn
+
+  StreamToAccountingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${StreamToAccountingFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Rules (bus -> queues)
+  RuleDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600 # events a rule could not deliver (same role as B's subscription DLQs)
+      SqsManagedSseEnabled: true
+
+  AnalyticsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref OrdersBus
+      EventPattern:
+        source: [orders.api]
+        detail-type: [OrderChanged]
+      Targets:
+        - Id: analytics-queue
+          Arn: !GetAtt AnalyticsQueue.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt RuleDLQ.Arn
+
+  NotificationsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref OrdersBus
+      EventPattern:
+        source: [orders.api]
+        detail-type: [OrderChanged]
+        detail:
+          status: [delivered]
+      Targets:
+        - Id: notifications-queue
+          Arn: !GetAtt NotificationsQueue.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt RuleDLQ.Arn
+
+  # The block the console added for you. Each queue only accepts its own rule.
+  RuleTargetQueuesPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref AnalyticsQueue
+        - !Ref NotificationsQueue
+        - !Ref RuleDLQ
+      PolicyDocument:
+        Statement:
+          - Sid: AnalyticsRuleToAnalyticsQueue
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt AnalyticsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt AnalyticsRule.Arn
+          - Sid: NotificationsRuleToNotificationsQueue
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt NotificationsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt NotificationsRule.Arn
+          - Sid: RulesToRuleDLQ
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt RuleDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !GetAtt AnalyticsRule.Arn
+                  - !GetAtt NotificationsRule.Arn
+
+  # ================================================================ Analytics
+  AnalyticsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AnalyticsDLQ.Arn
+        maxReceiveCount: 3
+
+  AnalyticsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AnalyticsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/consumers/
+      Handler: bus_analytics.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref AnalyticsBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub ${AnalyticsBucket.Arn}/orders/*
+      Events:
+        AnalyticsQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AnalyticsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  AnalyticsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AnalyticsFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Accounting (FIFO)
+  AccountingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true # name gets the required .fifo suffix automatically
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AccountingDLQ.Arn
+        maxReceiveCount: 3
+
+  AccountingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true # a FIFO queue's DLQ must be FIFO too
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AccountingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/consumers/
+      Handler: fifo_accounting.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref InvoicesTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt InvoicesTable.Arn
+      Events:
+        AccountingQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AccountingQueue.Arn
+            BatchSize: 10
+            # No MaximumBatchingWindowInSeconds: FIFO event sources do not support it.
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  AccountingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AccountingFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Notifications
+  NotificationsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationsDLQ.Arn
+        maxReceiveCount: 3
+
+  NotificationsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  NotificationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/consumers/
+      Handler: bus_notifications.lambda_handler
+      Timeout: 10
+      Events:
+        NotificationsQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  NotificationsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${NotificationsFunction}
+      RetentionInDays: 7
+
+  # ================================================================ Alerting
+  # One alarm per DLQ: 5 DLQs, 5 alarms. Each tells you exactly which hop failed.
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  StreamDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A stream forwarder gave up on a record. Check StreamToBus / StreamToAccounting logs; the stream keeps records 24h.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt StreamDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  RuleDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A rule could not deliver an event to its queue. Check the queue policy.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt RuleDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  AnalyticsDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Analytics consumer failed 3 times on a message.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AnalyticsDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  AccountingDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Accounting consumer failed 3 times on a message.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AccountingDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  NotificationsDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notifications consumer failed 3 times on a message.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt NotificationsDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the orders API
+    Value: !Sub https://${OrdersHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  OrdersTableName:
+    Value: !Ref OrdersTable
+  InvoicesTableName:
+    Value: !Ref InvoicesTable
+  AnalyticsBucketName:
+    Value: !Ref AnalyticsBucket
+  OrdersBusName:
+    Value: !Ref OrdersBus

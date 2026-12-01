@@ -42,13 +42,24 @@ pythonpath = [
     "template-a-sqs/src/consumer",
     "template-b-fanout/src/order",
     "template-b-fanout/src/consumers",
+    "template-c-eventbridge/src/api",
+    "template-c-eventbridge/src/stream",
+    "template-c-eventbridge/src/consumers",
 ]
-testpaths = ["template-a-sqs/tests", "template-b-fanout/tests"]
+testpaths = [
+    "template-a-sqs/tests",
+    "template-b-fanout/tests",
+    "template-c-eventbridge/tests",
+]
 # importlib mode: each lab can have its own tests/test_template.py without name clashes
 addopts = "--strict-markers --import-mode=importlib"
 
 [tool.coverage.run]
-source = ["template-a-sqs/src", "template-b-fanout/src"]
+source = [
+    "template-a-sqs/src",
+    "template-b-fanout/src",
+    "template-c-eventbridge/src",
+]
 branch = true
 
 [tool.coverage.report]

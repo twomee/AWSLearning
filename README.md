@@ -8,7 +8,7 @@ template you can deploy, break on purpose, and delete with one command.
 |---|---|---|---|
 | [A - SQS](template-a-sqs/) | One-to-one async, back pressure, retries, DLQ | Lambda, SQS, CloudWatch, SNS (alerts) | Done |
 | [B - Fan-out](template-b-fanout/) | One-to-many: one order event, many subscribers | + SNS topic -> SQS queues, DynamoDB, S3, CloudWatch Logs | Done |
-| C - Advanced | Real entry point, event routing, dual-write problem | + API Gateway / ALB, DynamoDB Streams, EventBridge | Planned |
+| [C - Event-driven](template-c-eventbridge/) | Real entry point, event routing, dual-write fix, FIFO ordering | + API Gateway, DynamoDB Streams, EventBridge, SQS FIFO | Built, not yet deployed |
 
 ## When to use what (the short version)
 
@@ -57,6 +57,7 @@ template-a-sqs/          one lab = one SAM app
   events/                sample invoke payloads
   README.md              diagram, design decisions, experiments
 template-b-fanout/       (same layout)
+template-c-eventbridge/  (same layout)
 docs/adr/                architecture decision records
 ```
 
@@ -65,3 +66,5 @@ docs/adr/                architecture decision records
 - [ADR 0001 - Use AWS SAM for infrastructure as code](docs/adr/0001-use-aws-sam.md)
 - [ADR 0002 - Partial batch responses for SQS consumers](docs/adr/0002-partial-batch-responses.md)
 - [ADR 0003 - SNS -> SQS fan-out with a queue per subscriber](docs/adr/0003-sns-sqs-fan-out.md)
+- [ADR 0004 - API Gateway HTTP API as the entry point](docs/adr/0004-api-gateway-http-api.md)
+- [ADR 0005 - Produce events from DynamoDB Streams](docs/adr/0005-events-from-dynamodb-streams.md)
