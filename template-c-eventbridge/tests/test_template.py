@@ -73,6 +73,20 @@ def test_stream_forwarders_never_drop_records_silently(resources):
     for name, _, props in sources:
         assert props["DestinationConfig"]["OnFailure"]["Type"] == "SQS", name
         assert "ReportBatchItemFailures" in props["FunctionResponseTypes"], name
+        # Experiment 5: with a retry limit, a forwarder broken for a few seconds gives up and
+        # the event never reaches the bus. An outbox relay must retry until it succeeds.
+        assert props["MaximumRetryAttempts"] == -1, f"{name} must retry until success"
+
+
+def test_every_stream_forwarder_has_a_falling_behind_alarm(resources):
+    # Retrying forever is silent: nothing lands in a DLQ. IteratorAge is the only signal.
+    watched = {
+        alarm["Dimensions"][0]["Value"]["Ref"]
+        for alarm in _of_type(resources, "AWS::CloudWatch::Alarm").values()
+        if alarm["MetricName"] == "IteratorAge"
+    }
+    forwarders = {name for name, _, _ in _event_sources(resources, "DynamoDB")}
+    assert forwarders <= watched, f"no IteratorAge alarm for {forwarders - watched}"
 
 
 # ---------------------------------------------------------------- rules

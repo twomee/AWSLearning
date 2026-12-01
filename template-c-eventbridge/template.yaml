@@ -144,8 +144,11 @@ Resources:
   # broken, accounting still gets its events, and vice versa.
   #
   # Why no event is lost: a stream record is only "done" when the forwarder succeeds.
-  # On failure Lambda retries the same record (in order) until MaximumRetryAttempts,
-  # then sends a pointer to it to StreamDLQ. The stream keeps records for 24 hours.
+  # On failure Lambda retries the SAME record, in order, until it succeeds or the record
+  # expires from the stream (24 hours). Records behind it wait (that keeps the order).
+  # IteratorAge alarms tell you it is stuck long before the 24 hours run out.
+  # Lesson from Experiment 5: disabling the trigger is NOT a safe pause. With
+  # StartingPosition LATEST, re-enabling it skipped the records written while it was off.
   # (EventBridge Pipes would do this without code, but it does not exist in il-central-1.)
   StreamDLQ:
     Type: AWS::SQS::Queue
@@ -182,7 +185,10 @@ Resources:
             Stream: !GetAtt OrdersTable.StreamArn
             StartingPosition: LATEST
             BatchSize: 10
-            MaximumRetryAttempts: 3
+            # -1 = retry until success. An outbox relay must not give up and move on:
+            # it has no business logic, so a failure is almost always infrastructure
+            # (permissions, throttling) that a fix or time resolves.
+            MaximumRetryAttempts: -1
             BisectBatchOnFunctionError: true
             FunctionResponseTypes:
               - ReportBatchItemFailures
@@ -227,7 +233,10 @@ Resources:
             Stream: !GetAtt OrdersTable.StreamArn
             StartingPosition: LATEST
             BatchSize: 10
-            MaximumRetryAttempts: 3
+            # -1 = retry until success. An outbox relay must not give up and move on:
+            # it has no business logic, so a failure is almost always infrastructure
+            # (permissions, throttling) that a fix or time resolves.
+            MaximumRetryAttempts: -1
             BisectBatchOnFunctionError: true
             FunctionResponseTypes:
               - ReportBatchItemFailures
@@ -458,7 +467,7 @@ Resources:
       RetentionInDays: 7
 
   # ================================================================ Alerting
-  # One alarm per DLQ: 5 DLQs, 5 alarms. Each tells you exactly which hop failed.
+  # One alarm per DLQ plus one per forwarder. Each tells you exactly which hop failed.
   AlertsTopic:
     Type: AWS::SNS::Topic
     Properties:
@@ -466,10 +475,48 @@ Resources:
         - Protocol: email
           Endpoint: !Ref AlertEmail
 
+  # A stuck forwarder does not throw messages anywhere: it just falls behind.
+  # IteratorAge = age of the newest record it has processed. Over 1 minute for 3 minutes = stuck.
+  StreamToBusBehindAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Stream -> bus forwarder is falling behind. Check its logs; events wait in the stream (24h).
+      Namespace: AWS/Lambda
+      MetricName: IteratorAge
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StreamToBusFunction
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 60000 # milliseconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  StreamToAccountingBehindAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Stream -> accounting forwarder is falling behind. Check its logs; events wait in the stream (24h).
+      Namespace: AWS/Lambda
+      MetricName: IteratorAge
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StreamToAccountingFunction
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 60000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
   StreamDLQAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: A stream forwarder gave up on a record. Check StreamToBus / StreamToAccounting logs; the stream keeps records 24h.
+      AlarmDescription: A stream record expired before a forwarder could deliver it (24h). Replay is manual.
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
       Dimensions:

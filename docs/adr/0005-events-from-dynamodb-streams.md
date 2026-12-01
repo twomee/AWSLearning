@@ -32,9 +32,13 @@ no other permission). Two forwarder Lambdas read the stream:
 ## Consequences
 
 - A saved order always produces its events (at-least-once). Consumers must stay idempotent.
-- A forwarder stops at the first failed record and retries from it, so per-order order is kept.
-  After 3 retries a pointer to the record goes to the stream DLQ (with an alarm). The DLQ holds
-  metadata, not the record itself; replay must happen within the stream's 24-hour retention.
+- A forwarder stops at the first failed record and retries it **until it succeeds**
+  (`MaximumRetryAttempts: -1`), so per-order order is kept and no event is skipped. Records
+  behind it wait. An IteratorAge alarm fires when a forwarder falls more than a minute behind.
+  Only a record that expires (24 hours) goes to the stream DLQ, as metadata, not the record itself.
+- The first version gave up after 3 retries. Experiment 5 showed two gaps: a short outage would
+  skip events, and disabling the trigger then re-enabling it (StartingPosition LATEST) skipped
+  the records written meanwhile. **Disabling a stream trigger is not a safe pause.**
 - Events contain the table's data shape, converted to a clean domain event by the forwarder.
   Consumers never see DynamoDB's `{"S": ...}` format.
 - A stream allows about 2 concurrent readers per shard. Two forwarders use that budget, so a

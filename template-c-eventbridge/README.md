@@ -18,7 +18,7 @@ flowchart TB
 
     FA -- "group = orderId" --> QF[(accounting.fifo)] --> LF[Accounting λ] --> INV[(DynamoDB invoices)]
 
-    FB & FA -. "gave up after 3 retries" .-> SD[(stream DLQ)]
+    FB & FA -. "record expired (24h)" .-> SD[(stream DLQ)]
     BUS -. "rule could not deliver" .-> RD[(rule DLQ)]
 ```
 
@@ -45,6 +45,17 @@ weakest hop.**
 EventBridge Pipes would do this with no code, but it does not exist in il-central-1. Two
 forwarders, not one: if one is broken, the other keeps delivering. A single forwarder doing
 both `PutEvents` and `SendMessage` would be a small dual-write of its own.
+
+### What Experiment 5 taught us (the first time)
+The first version of this lab told you to **disable the forwarder's trigger** and re-enable it.
+The orders written while it was off **never reached the bus**: with `StartingPosition: LATEST`,
+the re-enabled trigger continued from "now". And the forwarders gave up after 3 retries, so a
+failure longer than a few seconds would also have skipped events (into the stream DLQ).
+
+Fixes: the forwarders now **retry until success** (`MaximumRetryAttempts: -1`), an
+**IteratorAge alarm** reports a forwarder falling behind, and the experiment breaks a
+permission instead of disabling the trigger. Lesson: *"it broke for a minute"* and *"I turned it
+off for a minute"* are different failures, and only testing showed it.
 
 ## Order lifecycle
 
@@ -86,7 +97,7 @@ curl -s -X PATCH "$API/orders/<orderId>" -H 'content-type: application/json' -d 
 | 2 | `PATCH` it to `shipped`, then `delivered` | `v2`, `v3` files in S3. Notifications logs `NOTIFY customer`. Accounting: `nothing to bill` |
 | 3 | `PATCH` a new order straight to `delivered` | `409` with `"currentStatus": "placed"` |
 | 4 | `POST` an order, then `PATCH` it to `cancelled` | The invoice's `invoiceStatus` becomes `void` |
-| 5 | **The dual-write test.** Disable StreamToBusFunction's trigger, `POST` 2 orders, wait a minute, enable it again | While off: orders are saved, nothing reaches analytics. After: both arrive. In B these events were gone forever; here the stream kept them (up to 24 h) |
+| 5 | **The dual-write test.** Remove the `events:PutEvents` statement from `StreamToBusFunction` in `template.yaml`, `sam deploy`, `POST` 2 orders, wait 5 minutes, restore it, `sam deploy` | While broken: orders are saved, the forwarder logs `AccessDenied` again and again, accounting works, and `StreamToBusBehindAlarm` emails you. After the fix: both orders arrive in S3. In B these events were gone forever |
 | 6 | `POST` `{"item": "x", "fail": true}`, then `POST` a normal order | The poison order fails 3× → accounting FIFO DLQ → email. The normal order is invoiced right away: its group is not blocked |
 | 7 | Run the POST 30 times quickly in a loop | Some return `429 Too Many Requests`: the throttle protects your bill |
 
